@@ -28,6 +28,10 @@ type fakeGithubClient struct {
 	headSHA          string
 	headSHAErr       error
 
+	createCheckRunID    int64
+	createCheckRunErr   error
+	completeCheckRunErr error
+
 	mu               sync.Mutex
 	reviewCalled     bool
 	reviewComments   []githubapp.InlineComment
@@ -37,6 +41,16 @@ type fakeGithubClient struct {
 	summaryBody      string
 	createReviewErr  error
 	upsertSummaryErr error
+
+	createCheckRunCalled       bool
+	createCheckRunHeadSHA      string
+	createCheckRunName         string
+	completeCheckRunCalled     bool
+	completeCheckRunID         int64
+	completeCheckRunName       string
+	completeCheckRunConclusion string
+	completeCheckRunTitle      string
+	completeCheckRunSummary    string
 }
 
 func (f *fakeGithubClient) GetFileContent(_ context.Context, _ int64, _, _, _, _ string) ([]byte, bool, error) {
@@ -71,6 +85,27 @@ func (f *fakeGithubClient) UpsertSummaryComment(_ context.Context, _ int64, _, _
 	f.summaryCalled = true
 	f.summaryBody = body
 	return f.upsertSummaryErr
+}
+
+func (f *fakeGithubClient) CreateCheckRun(_ context.Context, _ int64, _, _, headSHA, name string) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.createCheckRunCalled = true
+	f.createCheckRunHeadSHA = headSHA
+	f.createCheckRunName = name
+	return f.createCheckRunID, f.createCheckRunErr
+}
+
+func (f *fakeGithubClient) CompleteCheckRun(_ context.Context, _ int64, _, _ string, checkRunID int64, name, conclusion, title, summary string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.completeCheckRunCalled = true
+	f.completeCheckRunID = checkRunID
+	f.completeCheckRunName = name
+	f.completeCheckRunConclusion = conclusion
+	f.completeCheckRunTitle = title
+	f.completeCheckRunSummary = summary
+	return f.completeCheckRunErr
 }
 
 type fakeHistoryStore struct {
@@ -658,4 +693,171 @@ func TestOrchestrator_ReviewPR_HistoryNotSavedWhenCreateReviewFails(t *testing.T
 	if history.called {
 		t.Fatal("expected SaveReview not to be called when the review wasn't fully posted")
 	}
+}
+
+func TestOrchestrator_ReviewPR_CheckRun_CleanReviewIsSuccess(t *testing.T) {
+	gh := &fakeGithubClient{files: []githubapp.PRFile{patchFile("a.go", 1)}, createCheckRunID: 99}
+
+	o := NewOrchestrator(&FakeProvider{}, gh, nil, nil, nil)
+	if err := o.ReviewPR(context.Background(), 42, "octo-org", "octo-repo", 7, "deadbeef"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	gh.mu.Lock()
+	defer gh.mu.Unlock()
+	if !gh.createCheckRunCalled || gh.createCheckRunHeadSHA != "deadbeef" || gh.createCheckRunName != checkRunName {
+		t.Fatalf("got CreateCheckRun called=%v headSHA=%q name=%q, want called with deadbeef/%q", gh.createCheckRunCalled, gh.createCheckRunHeadSHA, gh.createCheckRunName, checkRunName)
+	}
+	if !gh.completeCheckRunCalled || gh.completeCheckRunID != 99 || gh.completeCheckRunConclusion != "success" {
+		t.Fatalf("got CompleteCheckRun called=%v id=%d conclusion=%q, want called with id=99 conclusion=success", gh.completeCheckRunCalled, gh.completeCheckRunID, gh.completeCheckRunConclusion)
+	}
+}
+
+func TestOrchestrator_ReviewPR_CheckRun_FindingsAreNeutral(t *testing.T) {
+	gh := &fakeGithubClient{files: []githubapp.PRFile{patchFile("a.go", 1)}}
+	provider := &FakeProvider{Findings: []Finding{
+		{File: "a.go", Line: 1, Severity: "error", Category: "bug", Message: "a bug"},
+	}}
+
+	o := NewOrchestrator(provider, gh, nil, nil, nil)
+	if err := o.ReviewPR(context.Background(), 42, "octo-org", "octo-repo", 7, "deadbeef"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	gh.mu.Lock()
+	defer gh.mu.Unlock()
+	if gh.completeCheckRunConclusion != "neutral" {
+		t.Fatalf("got conclusion %q, want neutral when findings exist", gh.completeCheckRunConclusion)
+	}
+	if !strings.Contains(gh.completeCheckRunSummary, "bug") {
+		t.Fatalf("got summary %q, want it to mention the bug category", gh.completeCheckRunSummary)
+	}
+}
+
+func TestOrchestrator_ReviewPR_CheckRun_ErrorIsNeutralReviewUnavailable(t *testing.T) {
+	failingGH := &failingListFilesClient{}
+
+	o := NewOrchestrator(&FakeProvider{}, failingGH, nil, nil, nil)
+	if err := o.ReviewPR(context.Background(), 42, "octo-org", "octo-repo", 7, "deadbeef"); err == nil {
+		t.Fatal("expected ListPRFiles error to propagate")
+	}
+
+	failingGH.mu.Lock()
+	defer failingGH.mu.Unlock()
+	if failingGH.completeCheckRunConclusion != "neutral" || failingGH.completeCheckRunTitle != "Review unavailable" {
+		t.Fatalf("got conclusion=%q title=%q, want neutral/\"Review unavailable\"", failingGH.completeCheckRunConclusion, failingGH.completeCheckRunTitle)
+	}
+}
+
+// failingListFilesClient wraps fakeGithubClient to force a ListPRFiles
+// error without adding a new field+branch to the shared fake just for this
+// one early-failure case.
+type failingListFilesClient struct {
+	fakeGithubClient
+}
+
+func (f *failingListFilesClient) ListPRFiles(_ context.Context, _ int64, _, _ string, _ int) ([]githubapp.PRFile, error) {
+	return nil, errors.New("boom")
+}
+
+func TestOrchestrator_ReviewPR_CheckRun_CreateFailureSkipsComplete(t *testing.T) {
+	gh := &fakeGithubClient{
+		files:             []githubapp.PRFile{patchFile("a.go", 1)},
+		createCheckRunErr: errors.New("no checks permission"),
+	}
+
+	o := NewOrchestrator(&FakeProvider{}, gh, nil, nil, nil)
+	if err := o.ReviewPR(context.Background(), 42, "octo-org", "octo-repo", 7, "deadbeef"); err != nil {
+		t.Fatalf("expected a check-run creation failure to be best-effort, got: %v", err)
+	}
+
+	gh.mu.Lock()
+	defer gh.mu.Unlock()
+	if gh.completeCheckRunCalled {
+		t.Fatal("expected CompleteCheckRun not to be called when CreateCheckRun failed")
+	}
+}
+
+func TestOrchestrator_ReviewPR_CheckRun_CompleteFailureDoesNotFailReview(t *testing.T) {
+	gh := &fakeGithubClient{
+		files:               []githubapp.PRFile{patchFile("a.go", 1)},
+		completeCheckRunErr: errors.New("boom"),
+	}
+
+	o := NewOrchestrator(&FakeProvider{}, gh, nil, nil, nil)
+	if err := o.ReviewPR(context.Background(), 42, "octo-org", "octo-repo", 7, "deadbeef"); err != nil {
+		t.Fatalf("expected a check-run completion failure to be best-effort, got: %v", err)
+	}
+}
+
+func TestCheckRunResult(t *testing.T) {
+	tests := []struct {
+		name                            string
+		reviewErr                       error
+		findings                        []Finding
+		reviewedFiles, totalFiles       int
+		wantConclusion, wantTitleSubstr string
+	}{
+		{
+			name:            "review error is neutral and unavailable",
+			reviewErr:       errors.New("list PR files: boom"),
+			wantConclusion:  "neutral",
+			wantTitleSubstr: "Review unavailable",
+		},
+		{
+			name:            "no findings is success",
+			findings:        nil,
+			reviewedFiles:   3,
+			totalFiles:      3,
+			wantConclusion:  "success",
+			wantTitleSubstr: "No findings",
+		},
+		{
+			name: "findings without error severity is neutral, not needs-attention",
+			findings: []Finding{
+				{File: "a.go", Line: 1, Severity: "warning", Category: "style", Message: "nit"},
+			},
+			reviewedFiles:   1,
+			totalFiles:      1,
+			wantConclusion:  "neutral",
+			wantTitleSubstr: "1 findings",
+		},
+		{
+			name: "findings with error severity still neutral, never failure",
+			findings: []Finding{
+				{File: "a.go", Line: 1, Severity: "error", Category: "bug", Message: "bad bug"},
+			},
+			reviewedFiles:   1,
+			totalFiles:      1,
+			wantConclusion:  "neutral",
+			wantTitleSubstr: "1 findings",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conclusion, title, summary := checkRunResult(tt.reviewErr, tt.findings, tt.reviewedFiles, tt.totalFiles)
+			if conclusion != tt.wantConclusion {
+				t.Fatalf("got conclusion %q, want %q", conclusion, tt.wantConclusion)
+			}
+			if !strings.Contains(title, tt.wantTitleSubstr) {
+				t.Fatalf("got title %q, want it to contain %q", title, tt.wantTitleSubstr)
+			}
+			if summary == "" {
+				t.Fatal("got empty summary")
+			}
+		})
+	}
+
+	t.Run("verdict reflects error-severity findings in the summary text", func(t *testing.T) {
+		_, _, cleanSummary := checkRunResult(nil, []Finding{{Severity: "warning", Category: "style"}}, 1, 1)
+		if !strings.Contains(cleanSummary, "looks good") {
+			t.Fatalf("got summary %q, want it to say looks good with no error-severity findings", cleanSummary)
+		}
+
+		_, _, badSummary := checkRunResult(nil, []Finding{{Severity: "error", Category: "bug"}}, 1, 1)
+		if !strings.Contains(badSummary, "needs attention") {
+			t.Fatalf("got summary %q, want it to say needs attention with an error-severity finding", badSummary)
+		}
+	})
 }
