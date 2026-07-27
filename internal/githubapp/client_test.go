@@ -615,3 +615,156 @@ func TestClient_ListReviewComments(t *testing.T) {
 		})
 	}
 }
+
+func TestClient_CreateCheckRun(t *testing.T) {
+	const installationID = 42
+
+	tests := []struct {
+		name       string
+		createResp int
+		wantErr    bool
+	}{
+		{name: "success", createResp: http.StatusCreated},
+		{name: "github api error", createResp: http.StatusForbidden, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotBody struct {
+				Name      *string `json:"name"`
+				HeadSHA   *string `json:"head_sha"`
+				Status    *string `json:"status"`
+				StartedAt *string `json:"started_at"`
+			}
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == fmt.Sprintf("/app/installations/%d/access_tokens", installationID):
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"token":      "test-token",
+						"expires_at": time.Now().Add(5 * time.Minute),
+					})
+				case r.Method == http.MethodPost && r.URL.Path == "/repos/octo-org/octo-repo/check-runs":
+					_ = json.NewDecoder(r.Body).Decode(&gotBody)
+					w.WriteHeader(tt.createResp)
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": 123})
+				default:
+					t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+				}
+			}))
+			defer ts.Close()
+
+			client, err := New(1, testKey)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			client.baseURL = ts.URL
+
+			id, err := client.CreateCheckRun(context.Background(), installationID, "octo-org", "octo-repo", "deadbeef", "Argus Review")
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if id != 123 {
+				t.Fatalf("got check run id %d, want 123", id)
+			}
+			if gotBody.Name == nil || *gotBody.Name != "Argus Review" {
+				t.Fatalf("got name %v, want Argus Review", gotBody.Name)
+			}
+			if gotBody.HeadSHA == nil || *gotBody.HeadSHA != "deadbeef" {
+				t.Fatalf("got head_sha %v, want deadbeef", gotBody.HeadSHA)
+			}
+			if gotBody.Status == nil || *gotBody.Status != "in_progress" {
+				t.Fatalf("got status %v, want in_progress", gotBody.Status)
+			}
+			if gotBody.StartedAt == nil {
+				t.Fatal("expected started_at to be set")
+			}
+		})
+	}
+}
+
+func TestClient_CompleteCheckRun(t *testing.T) {
+	const installationID = 42
+
+	tests := []struct {
+		name       string
+		updateResp int
+		wantErr    bool
+	}{
+		{name: "success", updateResp: http.StatusOK},
+		{name: "github api error", updateResp: http.StatusForbidden, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotBody struct {
+				Name        *string `json:"name"`
+				Status      *string `json:"status"`
+				Conclusion  *string `json:"conclusion"`
+				CompletedAt *string `json:"completed_at"`
+				Output      *struct {
+					Title   *string `json:"title"`
+					Summary *string `json:"summary"`
+				} `json:"output"`
+			}
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == fmt.Sprintf("/app/installations/%d/access_tokens", installationID):
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"token":      "test-token",
+						"expires_at": time.Now().Add(5 * time.Minute),
+					})
+				case r.Method == http.MethodPatch && r.URL.Path == "/repos/octo-org/octo-repo/check-runs/123":
+					_ = json.NewDecoder(r.Body).Decode(&gotBody)
+					w.WriteHeader(tt.updateResp)
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": 123})
+				default:
+					t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+				}
+			}))
+			defer ts.Close()
+
+			client, err := New(1, testKey)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			client.baseURL = ts.URL
+
+			err = client.CompleteCheckRun(context.Background(), installationID, "octo-org", "octo-repo", 123, "Argus Review", "neutral", "3 findings", "summary text")
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if gotBody.Name == nil || *gotBody.Name != "Argus Review" {
+				t.Fatalf("got name %v, want Argus Review", gotBody.Name)
+			}
+			if gotBody.Status == nil || *gotBody.Status != "completed" {
+				t.Fatalf("got status %v, want completed", gotBody.Status)
+			}
+			if gotBody.Conclusion == nil || *gotBody.Conclusion != "neutral" {
+				t.Fatalf("got conclusion %v, want neutral", gotBody.Conclusion)
+			}
+			if gotBody.CompletedAt == nil {
+				t.Fatal("expected completed_at to be set")
+			}
+			if gotBody.Output == nil || gotBody.Output.Title == nil || *gotBody.Output.Title != "3 findings" {
+				t.Fatalf("got output %+v, want title=3 findings", gotBody.Output)
+			}
+			if gotBody.Output.Summary == nil || *gotBody.Output.Summary != "summary text" {
+				t.Fatalf("got output summary %v, want %q", gotBody.Output.Summary, "summary text")
+			}
+		})
+	}
+}
