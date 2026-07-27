@@ -25,8 +25,18 @@ var severityRank = map[string]int{"info": 0, "warning": 1, "error": 2}
 
 const summaryCommentMarker = "<!-- argus-summary -->"
 
+// checkRunName is the name of the Check Run Argus publishes for each
+// review (see startCheckRun/completeCheckRun).
+const checkRunName = "Argus Review"
+
+// categoryOrder fixes the display order of findings categories, shared by
+// buildSummary (the PR comment) and checkRunResult (the Check Run output)
+// so both surfaces agree on ordering.
+var categoryOrder = []string{"bug", "security", "performance", "style", "maintainability"}
+
 // GithubClient is the subset of githubapp.Client the orchestrator needs to
-// fetch a PR's diff and config, and post its findings.
+// fetch a PR's diff and config, post its findings, and publish a Check Run
+// for the review.
 type GithubClient interface {
 	GetFileContent(ctx context.Context, installationID int64, owner, repo, ref, path string) ([]byte, bool, error)
 	GetPRHeadSHA(ctx context.Context, installationID int64, owner, repo string, prNumber int) (string, error)
@@ -34,6 +44,14 @@ type GithubClient interface {
 	ListReviewComments(ctx context.Context, installationID int64, owner, repo string, prNumber int) ([]githubapp.ReviewComment, error)
 	CreateReview(ctx context.Context, installationID int64, owner, repo string, prNumber int, commitSHA string, comments []githubapp.InlineComment, event, body string) error
 	UpsertSummaryComment(ctx context.Context, installationID int64, owner, repo string, prNumber int, body string) error
+	// CreateCheckRun starts an in_progress Check Run for headSHA, returning
+	// its ID for a later CompleteCheckRun call.
+	CreateCheckRun(ctx context.Context, installationID int64, owner, repo, headSHA, name string) (int64, error)
+	// CompleteCheckRun marks checkRunID completed with conclusion
+	// ("success", "neutral", ...) and the given output. name is passed
+	// again (not just at creation) because go-github's update options
+	// require it — an empty value would blank the check's name.
+	CompleteCheckRun(ctx context.Context, installationID int64, owner, repo string, checkRunID int64, name, conclusion, title, summary string) error
 }
 
 // Metrics records the review-path observability series described in
@@ -88,8 +106,10 @@ func NewOrchestrator(provider Provider, github GithubClient, logger *slog.Logger
 
 // ReviewPR fetches the PR's diff, reviews it, and posts inline comments
 // plus a summary comment. Provider errors on individual units are logged
-// and skipped rather than failing the whole review.
-func (o *Orchestrator) ReviewPR(ctx context.Context, installationID int64, owner, repo string, prNumber int, headSHA string) error {
+// and skipped rather than failing the whole review. The named return lets
+// the deferred completeCheckRun call see the review's final error (if any)
+// regardless of which return statement below produced it.
+func (o *Orchestrator) ReviewPR(ctx context.Context, installationID int64, owner, repo string, prNumber int, headSHA string) (err error) {
 	// Fires exactly once per invocation regardless of exit path (success or
 	// an early error), matching "reviews processed" semantics and giving an
 	// accurate latency reading even on fast failures.
@@ -104,24 +124,38 @@ func (o *Orchestrator) ReviewPR(ctx context.Context, installationID int64, owner
 	logger := logging.FromContext(ctx, o.logger).With("repo", owner+"/"+repo, "pr", prNumber, "head_sha", headSHA)
 	ctx = logging.WithLogger(ctx, logger)
 
+	// Declared here (rather than := at first use below) so the deferred
+	// completeCheckRun closure can see their final values on every exit
+	// path, including the early returns further down.
+	var (
+		findings      []Finding
+		reviewedFiles int
+		totalFiles    int
+	)
+
+	checkRunID, checkRunOK := o.startCheckRun(ctx, installationID, owner, repo, headSHA)
+	defer func() {
+		o.completeCheckRun(ctx, installationID, owner, repo, checkRunID, checkRunOK, err, findings, reviewedFiles, totalFiles)
+	}()
+
 	cfg := o.loadConfig(ctx, installationID, owner, repo, headSHA)
 
-	files, err := o.github.ListPRFiles(ctx, installationID, owner, repo, prNumber)
-	if err != nil {
-		return fmt.Errorf("list PR files: %w", err)
+	files, listErr := o.github.ListPRFiles(ctx, installationID, owner, repo, prNumber)
+	if listErr != nil {
+		return fmt.Errorf("list PR files: %w", listErr)
 	}
-	totalFiles := len(files)
+	totalFiles = len(files)
 
 	files = FilterIgnored(files, cfg.Ignore)
 	sort.Slice(files, func(i, j int) bool { return files[i].Filename < files[j].Filename })
 	if len(files) > cfg.MaxFiles {
 		files = files[:cfg.MaxFiles]
 	}
-	reviewedFiles := len(files)
+	reviewedFiles = len(files)
 
 	units := BuildDiffUnits(files)
 
-	findings := o.reviewUnits(ctx, units, cfg.Persona)
+	findings = o.reviewUnits(ctx, units, cfg.Persona)
 	findings = filterByCategory(findings, cfg.Categories)
 	findings = filterBySeverityFloor(findings, cfg.MinSeverity)
 	findings = o.dedupAgainstExisting(ctx, installationID, owner, repo, prNumber, findings)
@@ -161,6 +195,69 @@ func (o *Orchestrator) saveHistory(ctx context.Context, owner, repo string, prNu
 	if err := o.history.SaveReview(ctx, rec, findings); err != nil {
 		logging.FromContext(ctx, o.logger).Warn("failed to persist review history", "err", err)
 	}
+}
+
+// startCheckRun creates an in_progress Check Run for this review, so a
+// long-running review shows as running in the PR's checks UI rather than
+// appearing not to have started. Best-effort: a failure (e.g. the GitHub
+// App wasn't granted the checks:write permission) is logged and ok is
+// false, in which case completeCheckRun no-ops rather than failing the
+// review.
+func (o *Orchestrator) startCheckRun(ctx context.Context, installationID int64, owner, repo, headSHA string) (id int64, ok bool) {
+	id, err := o.github.CreateCheckRun(ctx, installationID, owner, repo, headSHA, checkRunName)
+	if err != nil {
+		logging.FromContext(ctx, o.logger).Warn("failed to create check run", "err", err)
+		return 0, false
+	}
+	return id, true
+}
+
+// completeCheckRun finalizes the Check Run started by startCheckRun,
+// mapping the review's outcome to a conclusion via checkRunResult. It
+// no-ops when ok is false (no check run was created), and a publish
+// failure is logged rather than treated as a review failure — the same
+// best-effort contract as saveHistory. This is Argus's only informational
+// status surface: it never reports a conclusion that could read as
+// blocking a merge (see PRD.md §2 non-goals).
+func (o *Orchestrator) completeCheckRun(ctx context.Context, installationID int64, owner, repo string, checkRunID int64, ok bool, reviewErr error, findings []Finding, reviewedFiles, totalFiles int) {
+	if !ok {
+		return
+	}
+	conclusion, title, summary := checkRunResult(reviewErr, findings, reviewedFiles, totalFiles)
+	if err := o.github.CompleteCheckRun(ctx, installationID, owner, repo, checkRunID, checkRunName, conclusion, title, summary); err != nil {
+		logging.FromContext(ctx, o.logger).Warn("failed to complete check run", "err", err)
+	}
+}
+
+// checkRunResult maps a completed review to a Check Run conclusion, title,
+// and summary. "failure" is deliberately never returned: reviewErr gets
+// "neutral" (a graceful "review unavailable" status per PRD.md §5, not an
+// alarm), a clean review gets "success", and findings get "neutral" too —
+// informative without ever looking like a blocking status.
+func checkRunResult(reviewErr error, findings []Finding, reviewedFiles, totalFiles int) (conclusion, title, summary string) {
+	if reviewErr != nil {
+		return "neutral", "Review unavailable", fmt.Sprintf("Argus couldn't complete this review: %s", reviewErr)
+	}
+
+	bySeverity, byCategory := tallyFindings(findings)
+	verdict := "looks good"
+	if bySeverity["error"] > 0 {
+		verdict = "needs attention"
+	}
+
+	if len(findings) == 0 {
+		return "success", "No findings", fmt.Sprintf("Reviewed %d/%d changed files. Overall: %s.", reviewedFiles, totalFiles, verdict)
+	}
+
+	parts := make([]string, 0, len(byCategory))
+	for _, cat := range categoryOrder {
+		if n := byCategory[cat]; n > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", n, cat))
+		}
+	}
+	title = fmt.Sprintf("%d findings", len(findings))
+	summary = fmt.Sprintf("%s across %d/%d changed files. Overall: %s.", strings.Join(parts, ", "), reviewedFiles, totalFiles, verdict)
+	return "neutral", title, summary
 }
 
 // ReviewPRByNumber resolves the PR's current head SHA and runs the same
@@ -304,13 +401,21 @@ func formatFindingBody(f Finding) string {
 	return b.String()
 }
 
-func buildSummary(findings []Finding, filesReviewed, totalFiles int) string {
-	bySeverity := map[string]int{}
-	byCategory := map[string]int{}
+// tallyFindings counts findings by severity and by category. Shared by
+// buildSummary (the PR comment) and checkRunResult (the Check Run output)
+// so both surfaces report identical counts.
+func tallyFindings(findings []Finding) (bySeverity, byCategory map[string]int) {
+	bySeverity = map[string]int{}
+	byCategory = map[string]int{}
 	for _, f := range findings {
 		bySeverity[f.Severity]++
 		byCategory[f.Category]++
 	}
+	return bySeverity, byCategory
+}
+
+func buildSummary(findings []Finding, filesReviewed, totalFiles int) string {
+	bySeverity, byCategory := tallyFindings(findings)
 
 	verdict := "looks good"
 	if bySeverity["error"] > 0 {
@@ -322,7 +427,7 @@ func buildSummary(findings []Finding, filesReviewed, totalFiles int) string {
 	fmt.Fprintf(&b, "🛡️ **Argus review** — %d findings", len(findings))
 	if len(byCategory) > 0 {
 		parts := make([]string, 0, len(byCategory))
-		for _, cat := range []string{"bug", "security", "performance", "style", "maintainability"} {
+		for _, cat := range categoryOrder {
 			if n := byCategory[cat]; n > 0 {
 				parts = append(parts, fmt.Sprintf("%d %s", n, cat))
 			}
