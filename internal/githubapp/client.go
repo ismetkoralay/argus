@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/bradleyfalzon/ghinstallation/v2"
 	"github.com/google/go-github/v88/github"
@@ -250,6 +251,54 @@ func (c *Client) CreateReview(ctx context.Context, installationID int64, owner, 
 
 	if _, _, err := ghClient.PullRequests.CreateReview(ctx, owner, repo, prNumber, review); err != nil {
 		return fmt.Errorf("failed to create PR review: %w", err)
+	}
+	return nil
+}
+
+// CreateCheckRun starts an in_progress Check Run named name for headSHA,
+// returning its ID for a later CompleteCheckRun call. Requires the GitHub
+// App to have the checks:write repository permission.
+func (c *Client) CreateCheckRun(ctx context.Context, installationID int64, owner, repo, headSHA, name string) (int64, error) {
+	ghClient, err := c.installationClient(installationID)
+	if err != nil {
+		return 0, err
+	}
+
+	run, _, err := ghClient.Checks.CreateCheckRun(ctx, owner, repo, github.CreateCheckRunOptions{
+		Name:      name,
+		HeadSHA:   headSHA,
+		Status:    github.Ptr("in_progress"),
+		StartedAt: &github.Timestamp{Time: time.Now()},
+	})
+	if err != nil {
+		return 0, fmt.Errorf("failed to create check run: %w", err)
+	}
+	return run.GetID(), nil
+}
+
+// CompleteCheckRun marks checkRunID completed with the given conclusion
+// ("success", "neutral", ...) and output. name must be repeated here (not
+// just at creation) because go-github's UpdateCheckRunOptions.Name is a
+// required, non-omitempty field — leaving it empty would blank the check's
+// name.
+func (c *Client) CompleteCheckRun(ctx context.Context, installationID int64, owner, repo string, checkRunID int64, name, conclusion, title, summary string) error {
+	ghClient, err := c.installationClient(installationID)
+	if err != nil {
+		return err
+	}
+
+	_, _, err = ghClient.Checks.UpdateCheckRun(ctx, owner, repo, checkRunID, github.UpdateCheckRunOptions{
+		Name:        name,
+		Status:      github.Ptr("completed"),
+		Conclusion:  github.Ptr(conclusion),
+		CompletedAt: &github.Timestamp{Time: time.Now()},
+		Output: &github.CheckRunOutput{
+			Title:   github.Ptr(title),
+			Summary: github.Ptr(summary),
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("failed to complete check run: %w", err)
 	}
 	return nil
 }
