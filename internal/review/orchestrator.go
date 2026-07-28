@@ -314,7 +314,7 @@ func (o *Orchestrator) dedupAgainstExisting(ctx context.Context, installationID 
 
 	kept := make([]Finding, 0, len(findings))
 	for _, f := range findings {
-		if !posted[findingID(f)] {
+		if !posted[FindingID(f)] {
 			kept = append(kept, f)
 		}
 	}

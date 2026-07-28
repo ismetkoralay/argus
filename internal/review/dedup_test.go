@@ -9,16 +9,16 @@ func TestFindingID_StableAndDistinct(t *testing.T) {
 	differentMessage := Finding{File: "main.go", Line: 12, Severity: "error", Category: "bug", Message: "different message"}
 	differentFile := Finding{File: "other.go", Line: 12, Severity: "error", Category: "bug", Message: "nil check missing"}
 
-	if findingID(a) != findingID(sameA) {
+	if FindingID(a) != FindingID(sameA) {
 		t.Fatal("expected identity to depend only on file+line, not severity/category")
 	}
-	if findingID(a) == findingID(differentLine) {
+	if FindingID(a) == FindingID(differentLine) {
 		t.Fatal("expected different line to produce a different identity")
 	}
-	if findingID(a) != findingID(differentMessage) {
+	if FindingID(a) != FindingID(differentMessage) {
 		t.Fatal("expected identity to depend only on file+line, not message wording (LLM phrasing isn't stable across runs)")
 	}
-	if findingID(a) == findingID(differentFile) {
+	if FindingID(a) == FindingID(differentFile) {
 		t.Fatal("expected different file to produce a different identity")
 	}
 }
@@ -31,8 +31,8 @@ func TestWithFindingMarkerAndExtractFindingID_RoundTrip(t *testing.T) {
 	if !ok {
 		t.Fatal("expected to extract a finding ID, found none")
 	}
-	if got != findingID(f) {
-		t.Fatalf("got ID %q, want %q", got, findingID(f))
+	if got != FindingID(f) {
+		t.Fatalf("got ID %q, want %q", got, FindingID(f))
 	}
 }
 
