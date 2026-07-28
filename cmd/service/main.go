@@ -53,6 +53,7 @@ func main() {
 	// unlike a persistence failure mid-review, which orchestrator.go logs
 	// and continues past.
 	var reviewHistory review.HistoryStore
+	var feedbackStore review.FeedbackStore
 	var historyStore *history.Store
 	if cfg.DatabaseURL != "" {
 		s, err := history.New(context.Background(), cfg.DatabaseURL)
@@ -62,6 +63,7 @@ func main() {
 		}
 		historyStore = s
 		reviewHistory = s
+		feedbackStore = s
 		logger.Info("review history: enabled")
 	} else {
 		logger.Info("review history: disabled (no DATABASE_URL)")
@@ -69,11 +71,12 @@ func main() {
 
 	provider := llm.NewOllamaProvider(cfg.OllamaBaseURL, cfg.OllamaModel, nil, logger)
 	orchestrator := review.NewOrchestrator(provider, ghClient, logger, recorder, reviewHistory)
+	feedbackHandler := review.NewFeedbackHandler(ghClient, feedbackStore, logger)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", health.Handler)
 	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
-	mux.Handle("POST /webhooks/github", webhook.NewHandler(cfg.GitHubWebhookSecret, orchestrator, logger))
+	mux.Handle("POST /webhooks/github", webhook.NewHandler(cfg.GitHubWebhookSecret, orchestrator, feedbackHandler, logger))
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
