@@ -5,6 +5,7 @@ run:
 
 build:
 	CGO_ENABLED=0 go build -o bin/service ./cmd/service
+	CGO_ENABLED=0 go build -o bin/argusctl ./cmd/argusctl
 
 test:
 	go test -race -coverprofile=coverage.out ./...
