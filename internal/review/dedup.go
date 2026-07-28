@@ -8,7 +8,7 @@ import (
 	"strconv"
 )
 
-// findingMarkerFmt wraps a Finding's stable identity (see findingID) in an
+// findingMarkerFmt wraps a Finding's stable identity (see FindingID) in an
 // HTML comment appended to its posted comment body. A later review reads
 // this back (via extractFindingID) to recognize findings it already posted
 // without needing a database — GitHub's comment listing is the only state
@@ -17,21 +17,26 @@ const findingMarkerFmt = "<!-- argus-finding:%s -->"
 
 var findingMarkerRe = regexp.MustCompile(`<!-- argus-finding:([0-9a-f]+) -->`)
 
-// findingID returns a stable identity for a Finding, derived from the file
+// FindingID returns a stable identity for a Finding, derived from the file
 // and line only. The LLM's message wording (and even its category/severity
 // pick) isn't stable across review runs for the same unchanged code, so
 // including Message here would defeat dedup — two calls describing the same
 // line differently would hash to different IDs and both get posted. File+line
 // trades off catching multiple distinct findings on one line, but that's the
 // only signal that stays stable across reviews without a database.
-func findingID(f Finding) string {
+//
+// Exported because internal/history persists it alongside each finding
+// (as finding_hash) and internal/review/feedback.go uses it to attribute a
+// reply back to the finding it's about — both need the exact same hash
+// embedded in the posted comment marker below.
+func FindingID(f Finding) string {
 	h := sha256.Sum256([]byte(f.File + "\x00" + strconv.Itoa(f.Line)))
 	return hex.EncodeToString(h[:8])
 }
 
 // withFindingMarker appends f's identity marker to body.
 func withFindingMarker(body string, f Finding) string {
-	return fmt.Sprintf("%s\n%s", body, fmt.Sprintf(findingMarkerFmt, findingID(f)))
+	return fmt.Sprintf("%s\n%s", body, fmt.Sprintf(findingMarkerFmt, FindingID(f)))
 }
 
 // extractFindingID reads a finding identity marker out of a posted comment
