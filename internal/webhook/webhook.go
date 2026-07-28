@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"strings"
 
 	"github.com/google/go-github/v88/github"
 
@@ -21,6 +22,11 @@ const maxPayloadBytes = 1 << 20 // 1MB
 // prose that happens to mention "argus review" without the leading slash).
 var argusReviewCommandRe = regexp.MustCompile(`(?i)/argus\s+review\b`)
 
+// argusFeedbackCommandRe matches an /argus good or /argus bad reply,
+// capturing which one. Same anywhere-in-body, case-insensitive convention
+// as argusReviewCommandRe.
+var argusFeedbackCommandRe = regexp.MustCompile(`(?i)/argus\s+(good|bad)\b`)
+
 // Reviewer reviews a pull request's diff and posts the findings, acting as
 // a GitHub App installation. Implemented by internal/review.Orchestrator.
 type Reviewer interface {
@@ -28,10 +34,18 @@ type Reviewer interface {
 	ReviewPRByNumber(ctx context.Context, installationID int64, owner, repo string, prNumber int) error
 }
 
+// Feedback attributes a reply to one of Argus's inline comments back to the
+// finding it's about and records it. Implemented by
+// internal/review.FeedbackHandler.
+type Feedback interface {
+	RecordFeedback(ctx context.Context, installationID int64, owner, repo string, prNumber int, inReplyToCommentID int64, feedback string) error
+}
+
 // handler verifies and routes GitHub webhook deliveries.
 type handler struct {
 	secret   []byte
 	reviewer Reviewer
+	feedback Feedback
 	logger   *slog.Logger
 }
 
@@ -39,11 +53,13 @@ type handler struct {
 // App webhook secret used to verify X-Hub-Signature-256. reviewer runs a
 // full review on pull_request:opened, pull_request:synchronize, and an
 // issue_comment containing "/argus review" on an open pull request.
-func NewHandler(secret []byte, reviewer Reviewer, logger *slog.Logger) http.Handler {
+// feedback records an "/argus good"/"/argus bad" reply to one of Argus's
+// inline comments (a pull_request_review_comment event).
+func NewHandler(secret []byte, reviewer Reviewer, feedback Feedback, logger *slog.Logger) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &handler{secret: secret, reviewer: reviewer, logger: logger}
+	return &handler{secret: secret, reviewer: reviewer, feedback: feedback, logger: logger}
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -71,6 +87,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		task = h.pullRequestTask(e, reqLogger)
 	case *github.IssueCommentEvent:
 		task = h.issueCommentTask(e, reqLogger)
+	case *github.PullRequestReviewCommentEvent:
+		task = h.reviewCommentTask(e, reqLogger)
 	}
 
 	// Respond immediately so GitHub doesn't time out; review async.
@@ -132,6 +150,46 @@ func (h *handler) issueCommentTask(e *github.IssueCommentEvent, reqLogger *slog.
 		ctx := logging.WithLogger(context.Background(), reqLogger)
 		if err := h.reviewer.ReviewPRByNumber(ctx, installationID, owner, repo, prNumber); err != nil {
 			reqLogger.Error("failed to review PR via /argus review", "err", err, "owner", owner, "repo", repo, "pr", prNumber)
+		}
+	}
+}
+
+// reviewCommentTask returns the feedback recording to run for a
+// pull_request_review_comment event, or nil unless it's a newly created
+// "/argus good"/"/argus bad" reply (comment.in_reply_to_id set — a fresh
+// top-level review comment has nothing to attribute feedback to) from a
+// non-bot user. reqLogger already carries the delivery ID; the returned
+// closure stores it on the context passed to the feedback handler so every
+// log line is correlated.
+func (h *handler) reviewCommentTask(e *github.PullRequestReviewCommentEvent, reqLogger *slog.Logger) func() {
+	if e.GetAction() != "created" {
+		return nil
+	}
+	if e.GetComment().GetUser().GetType() == "Bot" {
+		return nil
+	}
+	inReplyTo := e.GetComment().GetInReplyTo()
+	if inReplyTo == 0 {
+		return nil
+	}
+	m := argusFeedbackCommandRe.FindStringSubmatch(e.GetComment().GetBody())
+	if m == nil {
+		return nil
+	}
+	feedback := "up"
+	if strings.EqualFold(m[1], "bad") {
+		feedback = "down"
+	}
+
+	installationID := e.GetInstallation().GetID()
+	owner := e.GetRepo().GetOwner().GetLogin()
+	repo := e.GetRepo().GetName()
+	prNumber := e.GetPullRequest().GetNumber()
+
+	return func() {
+		ctx := logging.WithLogger(context.Background(), reqLogger)
+		if err := h.feedback.RecordFeedback(ctx, installationID, owner, repo, prNumber, inReplyTo, feedback); err != nil {
+			reqLogger.Error("failed to record feedback", "err", err, "owner", owner, "repo", repo, "pr", prNumber)
 		}
 	}
 }
