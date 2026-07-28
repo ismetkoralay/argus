@@ -80,6 +80,54 @@ const argusReviewCommandEditedPayload = `{
   "installation": {"id": 42}
 }`
 
+const argusGoodReplyPayload = `{
+  "action": "created",
+  "pull_request": {"number": 7},
+  "comment": {"id": 555, "in_reply_to_id": 123, "body": "/argus good", "user": {"login": "octocat", "type": "User"}},
+  "repository": {"name": "octo-repo", "owner": {"login": "octo-org"}},
+  "installation": {"id": 42}
+}`
+
+const argusBadReplyPayload = `{
+  "action": "created",
+  "pull_request": {"number": 7},
+  "comment": {"id": 556, "in_reply_to_id": 123, "body": "/argus bad", "user": {"login": "octocat", "type": "User"}},
+  "repository": {"name": "octo-repo", "owner": {"login": "octo-org"}},
+  "installation": {"id": 42}
+}`
+
+const argusGoodNotAReplyPayload = `{
+  "action": "created",
+  "pull_request": {"number": 7},
+  "comment": {"id": 557, "body": "/argus good", "user": {"login": "octocat", "type": "User"}},
+  "repository": {"name": "octo-repo", "owner": {"login": "octo-org"}},
+  "installation": {"id": 42}
+}`
+
+const argusGoodReplyFromBotPayload = `{
+  "action": "created",
+  "pull_request": {"number": 7},
+  "comment": {"id": 558, "in_reply_to_id": 123, "body": "/argus good", "user": {"login": "argus[bot]", "type": "Bot"}},
+  "repository": {"name": "octo-repo", "owner": {"login": "octo-org"}},
+  "installation": {"id": 42}
+}`
+
+const unrelatedReplyPayload = `{
+  "action": "created",
+  "pull_request": {"number": 7},
+  "comment": {"id": 559, "in_reply_to_id": 123, "body": "thanks, fixed!", "user": {"login": "octocat", "type": "User"}},
+  "repository": {"name": "octo-repo", "owner": {"login": "octo-org"}},
+  "installation": {"id": 42}
+}`
+
+const argusGoodReplyEditedPayload = `{
+  "action": "edited",
+  "pull_request": {"number": 7},
+  "comment": {"id": 555, "in_reply_to_id": 123, "body": "/argus good", "user": {"login": "octocat", "type": "User"}},
+  "repository": {"name": "octo-repo", "owner": {"login": "octo-org"}},
+  "installation": {"id": 42}
+}`
+
 type fakeReviewer struct {
 	called          chan struct{}
 	err             error
@@ -115,6 +163,32 @@ func (f *fakeReviewer) ReviewPRByNumber(_ context.Context, installationID int64,
 	return f.err
 }
 
+type fakeFeedback struct {
+	called              chan struct{}
+	err                 error
+	gotInstallation     int64
+	gotOwner            string
+	gotRepo             string
+	gotPRNumber         int
+	gotInReplyToComment int64
+	gotFeedback         string
+}
+
+func newFakeFeedback() *fakeFeedback {
+	return &fakeFeedback{called: make(chan struct{}, 1)}
+}
+
+func (f *fakeFeedback) RecordFeedback(_ context.Context, installationID int64, owner, repo string, prNumber int, inReplyToCommentID int64, feedback string) error {
+	f.gotInstallation = installationID
+	f.gotOwner = owner
+	f.gotRepo = repo
+	f.gotPRNumber = prNumber
+	f.gotInReplyToComment = inReplyToCommentID
+	f.gotFeedback = feedback
+	f.called <- struct{}{}
+	return f.err
+}
+
 func sign(secret, body string) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(body))
@@ -133,7 +207,7 @@ func doRequest(t *testing.T, secret, body, signature, eventType string) *httptes
 	}
 
 	reviewer := newFakeReviewer()
-	h := NewHandler([]byte(secret), reviewer, nil)
+	h := NewHandler([]byte(secret), reviewer, nil, nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	return rec
@@ -216,7 +290,7 @@ func TestHandler_EventRouting(t *testing.T) {
 			req.Header.Set(github.EventTypeHeader, tt.eventType)
 
 			reviewer := newFakeReviewer()
-			h := NewHandler([]byte(testSecret), reviewer, nil)
+			h := NewHandler([]byte(testSecret), reviewer, nil, nil)
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 
@@ -283,7 +357,7 @@ func TestHandler_IssueCommentRouting(t *testing.T) {
 			req.Header.Set(github.EventTypeHeader, "issue_comment")
 
 			reviewer := newFakeReviewer()
-			h := NewHandler([]byte(testSecret), reviewer, nil)
+			h := NewHandler([]byte(testSecret), reviewer, nil, nil)
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 
@@ -303,6 +377,85 @@ func TestHandler_IssueCommentRouting(t *testing.T) {
 			case <-time.After(200 * time.Millisecond):
 				if tt.wantCalled {
 					t.Fatal("expected reviewer to be called, timed out waiting")
+				}
+			}
+		})
+	}
+}
+
+func TestHandler_ReviewCommentRouting(t *testing.T) {
+	tests := []struct {
+		name            string
+		payload         string
+		wantCalled      bool
+		wantFeedback    string
+		wantInReplyToID int64
+	}{
+		{
+			name:            "/argus good reply maps to up",
+			payload:         argusGoodReplyPayload,
+			wantCalled:      true,
+			wantFeedback:    "up",
+			wantInReplyToID: 123,
+		},
+		{
+			name:            "/argus bad reply maps to down",
+			payload:         argusBadReplyPayload,
+			wantCalled:      true,
+			wantFeedback:    "down",
+			wantInReplyToID: 123,
+		},
+		{
+			name:       "/argus good on a fresh (non-reply) comment is a no-op",
+			payload:    argusGoodNotAReplyPayload,
+			wantCalled: false,
+		},
+		{
+			name:       "/argus good reply from a bot is a no-op",
+			payload:    argusGoodReplyFromBotPayload,
+			wantCalled: false,
+		},
+		{
+			name:       "a reply without the command is a no-op",
+			payload:    unrelatedReplyPayload,
+			wantCalled: false,
+		},
+		{
+			name:       "an edited reply does not trigger (only created)",
+			payload:    argusGoodReplyEditedPayload,
+			wantCalled: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/webhooks/github", strings.NewReader(tt.payload))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(github.SHA256SignatureHeader, sign(testSecret, tt.payload))
+			req.Header.Set(github.EventTypeHeader, "pull_request_review_comment")
+
+			feedback := newFakeFeedback()
+			h := NewHandler([]byte(testSecret), newFakeReviewer(), feedback, nil)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("got status %d, want 200", rec.Code)
+			}
+
+			select {
+			case <-feedback.called:
+				if !tt.wantCalled {
+					t.Fatal("feedback handler was called but should not have been")
+				}
+				if feedback.gotInstallation != 42 || feedback.gotOwner != "octo-org" ||
+					feedback.gotRepo != "octo-repo" || feedback.gotPRNumber != 7 ||
+					feedback.gotInReplyToComment != tt.wantInReplyToID || feedback.gotFeedback != tt.wantFeedback {
+					t.Fatalf("feedback handler got unexpected args: %+v", feedback)
+				}
+			case <-time.After(200 * time.Millisecond):
+				if tt.wantCalled {
+					t.Fatal("expected feedback handler to be called, timed out waiting")
 				}
 			}
 		})
