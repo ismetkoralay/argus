@@ -106,3 +106,102 @@ func TestStore_SaveReview_ZeroFindingsPersistsReviewOnly(t *testing.T) {
 		t.Fatalf("got %d findings rows, want 0", findingCount)
 	}
 }
+
+func TestStore_SaveReview_PersistsFindingHash(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+
+	f := review.Finding{File: "a.go", Line: 1, Severity: "error", Category: "bug", Message: "bug in a.go"}
+	rec := review.Record{Repo: "octo-org/octo-repo", PRNumber: 11, HeadSHA: "deadbeef", FindingsCount: 1}
+	if err := store.SaveReview(ctx, rec, []review.Finding{f}); err != nil {
+		t.Fatalf("SaveReview: %v", err)
+	}
+
+	var gotHash string
+	err := store.db.QueryRowContext(ctx, `
+		SELECT f.finding_hash FROM findings f JOIN reviews r ON r.id = f.review_id
+		WHERE r.repo = $1 AND r.pr_number = $2`, rec.Repo, rec.PRNumber).Scan(&gotHash)
+	if err != nil {
+		t.Fatalf("query finding_hash: %v", err)
+	}
+	if gotHash != review.FindingID(f) {
+		t.Fatalf("got finding_hash %q, want %q", gotHash, review.FindingID(f))
+	}
+}
+
+func TestStore_RecordFeedback_UpdatesTheMatchingFinding(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+
+	f := review.Finding{File: "a.go", Line: 1, Severity: "error", Category: "bug", Message: "bug in a.go"}
+	rec := review.Record{Repo: "octo-org/octo-repo", PRNumber: 21, HeadSHA: "deadbeef", FindingsCount: 1}
+	if err := store.SaveReview(ctx, rec, []review.Finding{f}); err != nil {
+		t.Fatalf("SaveReview: %v", err)
+	}
+
+	if err := store.RecordFeedback(ctx, rec.Repo, rec.PRNumber, review.FindingID(f), "up"); err != nil {
+		t.Fatalf("RecordFeedback: %v", err)
+	}
+
+	var gotFeedback string
+	err := store.db.QueryRowContext(ctx, `
+		SELECT f.feedback FROM findings f JOIN reviews r ON r.id = f.review_id
+		WHERE r.repo = $1 AND r.pr_number = $2`, rec.Repo, rec.PRNumber).Scan(&gotFeedback)
+	if err != nil {
+		t.Fatalf("query feedback: %v", err)
+	}
+	if gotFeedback != "up" {
+		t.Fatalf("got feedback %q, want up", gotFeedback)
+	}
+}
+
+func TestStore_RecordFeedback_NoMatchReturnsError(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+
+	err := store.RecordFeedback(ctx, "octo-org/octo-repo", 999, "deadbeefcafe", "up")
+	if err == nil {
+		t.Fatal("expected an error when no finding matches, got nil")
+	}
+}
+
+func TestStore_CategoryStats_CountsFindingsAndFeedback(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+
+	bugA := review.Finding{File: "a.go", Line: 1, Severity: "error", Category: "bug", Message: "bug a"}
+	bugB := review.Finding{File: "b.go", Line: 2, Severity: "error", Category: "bug", Message: "bug b"}
+	styleA := review.Finding{File: "c.go", Line: 3, Severity: "warning", Category: "style", Message: "style a"}
+
+	rec := review.Record{Repo: "octo-org/octo-repo", PRNumber: 31, HeadSHA: "deadbeef", FindingsCount: 3}
+	if err := store.SaveReview(ctx, rec, []review.Finding{bugA, bugB, styleA}); err != nil {
+		t.Fatalf("SaveReview: %v", err)
+	}
+	if err := store.RecordFeedback(ctx, rec.Repo, rec.PRNumber, review.FindingID(bugA), "up"); err != nil {
+		t.Fatalf("RecordFeedback bugA: %v", err)
+	}
+	if err := store.RecordFeedback(ctx, rec.Repo, rec.PRNumber, review.FindingID(bugB), "down"); err != nil {
+		t.Fatalf("RecordFeedback bugB: %v", err)
+	}
+	// styleA deliberately gets no feedback, to prove up/down default to 0
+	// rather than counting unset feedback as either.
+
+	stats, err := store.CategoryStats(ctx)
+	if err != nil {
+		t.Fatalf("CategoryStats: %v", err)
+	}
+
+	byCategory := map[string]CategoryStat{}
+	for _, s := range stats {
+		byCategory[s.Category] = s
+	}
+
+	bug, ok := byCategory["bug"]
+	if !ok || bug.FindingsCount != 2 || bug.Up != 1 || bug.Down != 1 {
+		t.Fatalf("got bug stats %+v (found=%v), want FindingsCount=2 Up=1 Down=1", bug, ok)
+	}
+	style, ok := byCategory["style"]
+	if !ok || style.FindingsCount != 1 || style.Up != 0 || style.Down != 0 {
+		t.Fatalf("got style stats %+v (found=%v), want FindingsCount=1 Up=0 Down=0", style, ok)
+	}
+}
