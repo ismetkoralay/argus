@@ -224,6 +224,26 @@ func (c *Client) ListReviewComments(ctx context.Context, installationID int64, o
 	return comments, nil
 }
 
+// GetReviewComment fetches a single inline review comment by ID. Used to
+// resolve the parent comment of a reply, for feedback attribution.
+func (c *Client) GetReviewComment(ctx context.Context, installationID int64, owner, repo string, commentID int64) (ReviewComment, error) {
+	ghClient, err := c.installationClient(installationID)
+	if err != nil {
+		return ReviewComment{}, err
+	}
+
+	comment, _, err := ghClient.PullRequests.GetComment(ctx, owner, repo, commentID)
+	if err != nil {
+		return ReviewComment{}, fmt.Errorf("failed to get review comment: %w", err)
+	}
+
+	line := comment.GetLine()
+	if comment.Line == nil {
+		line = comment.GetOriginalLine()
+	}
+	return ReviewComment{Path: comment.GetPath(), Line: line, Body: comment.GetBody()}, nil
+}
+
 // CreateReview posts a single GitHub review on the given pull request,
 // anchoring each inline comment to its file/line on the head commit
 // (commitSHA). event is one of "COMMENT", "APPROVE", or "REQUEST_CHANGES".

@@ -768,3 +768,76 @@ func TestClient_CompleteCheckRun(t *testing.T) {
 		})
 	}
 }
+
+func TestClient_GetReviewComment(t *testing.T) {
+	const installationID = 42
+
+	tests := []struct {
+		name       string
+		statusCode int
+		body       map[string]any
+		wantErr    bool
+		want       ReviewComment
+	}{
+		{
+			name:       "current comment has line set",
+			statusCode: http.StatusOK,
+			body:       map[string]any{"id": 5, "path": "main.go", "line": 12, "body": "a finding"},
+			want:       ReviewComment{Path: "main.go", Line: 12, Body: "a finding"},
+		},
+		{
+			name:       "outdated comment falls back to original_line",
+			statusCode: http.StatusOK,
+			body:       map[string]any{"id": 5, "path": "main.go", "line": nil, "original_line": 7, "body": "an outdated finding"},
+			want:       ReviewComment{Path: "main.go", Line: 7, Body: "an outdated finding"},
+		},
+		{
+			name:       "github api error",
+			statusCode: http.StatusNotFound,
+			body:       map[string]any{"message": "Not Found"},
+			wantErr:    true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == fmt.Sprintf("/app/installations/%d/access_tokens", installationID):
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"token":      "test-token",
+						"expires_at": time.Now().Add(5 * time.Minute),
+					})
+				case r.URL.Path == "/repos/octo-org/octo-repo/pulls/comments/5":
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tt.statusCode)
+					_ = json.NewEncoder(w).Encode(tt.body)
+				default:
+					t.Fatalf("unexpected request: %s", r.URL.Path)
+				}
+			}))
+			defer ts.Close()
+
+			client, err := New(1, testKey)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			client.baseURL = ts.URL
+
+			got, err := client.GetReviewComment(context.Background(), installationID, "octo-org", "octo-repo", 5)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("got %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
