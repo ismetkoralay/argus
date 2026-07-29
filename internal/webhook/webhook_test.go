@@ -246,6 +246,23 @@ func TestHandler_SignatureVerification(t *testing.T) {
 	}
 }
 
+func TestHandler_OversizedBodyIsReportedDistinctlyFromABadSignature(t *testing.T) {
+	oversized := strings.Repeat("a", maxPayloadBytes+1)
+
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/github", strings.NewReader(oversized))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(github.SHA256SignatureHeader, sign(testSecret, oversized))
+	req.Header.Set(github.EventTypeHeader, "pull_request")
+
+	h := NewHandler([]byte(testSecret), newFakeReviewer(), nil, nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("got status %d, want %d (an oversized body should not be reported as a signature failure)", rec.Code, http.StatusRequestEntityTooLarge)
+	}
+}
+
 func TestHandler_EventRouting(t *testing.T) {
 	tests := []struct {
 		name       string

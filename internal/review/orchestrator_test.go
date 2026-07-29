@@ -32,6 +32,8 @@ type fakeGithubClient struct {
 	createCheckRunErr   error
 	completeCheckRunErr error
 
+	listPRFilesCalls int32
+
 	mu               sync.Mutex
 	reviewCalled     bool
 	reviewComments   []githubapp.InlineComment
@@ -62,6 +64,7 @@ func (f *fakeGithubClient) GetPRHeadSHA(_ context.Context, _ int64, _, _ string,
 }
 
 func (f *fakeGithubClient) ListPRFiles(_ context.Context, _ int64, _, _ string, _ int) ([]githubapp.PRFile, error) {
+	atomic.AddInt32(&f.listPRFilesCalls, 1)
 	return f.files, nil
 }
 
@@ -264,6 +267,81 @@ func TestOrchestrator_ReviewPR_BoundsConcurrency(t *testing.T) {
 	}
 	if maxInFlight < 2 {
 		t.Fatalf("got max in-flight %d, want fan-out to actually overlap (>= 2)", maxInFlight)
+	}
+}
+
+func TestOrchestrator_ReviewPR_CollapsesConcurrentDuplicateReviews(t *testing.T) {
+	gh := &fakeGithubClient{files: []githubapp.PRFile{patchFile("a.go", 1)}}
+
+	started := make(chan struct{})
+	var startOnce sync.Once
+	release := make(chan struct{})
+	provider := &FakeProvider{FindingsFunc: func(unit DiffUnit) ([]Finding, error) {
+		startOnce.Do(func() { close(started) })
+		<-release
+		return []Finding{{File: unit.File, Line: 1, Severity: "error", Category: "bug", Message: "bug"}}, nil
+	}}
+
+	o := NewOrchestrator(provider, gh, nil, nil, nil)
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errs[0] = o.ReviewPR(context.Background(), 42, "octo-org", "octo-repo", 7, "deadbeef")
+	}()
+	<-started // first call is in flight, blocked on release
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errs[1] = o.ReviewPR(context.Background(), 42, "octo-org", "octo-repo", 7, "deadbeef")
+	}()
+	time.Sleep(20 * time.Millisecond) // let the second call join the in-flight singleflight key
+	close(release)
+	wg.Wait()
+
+	if errs[0] != nil || errs[1] != nil {
+		t.Fatalf("unexpected errors: %v, %v", errs[0], errs[1])
+	}
+	if calls := atomic.LoadInt32(&gh.listPRFilesCalls); calls != 1 {
+		t.Fatalf("got %d ListPRFiles calls, want 1 (the second concurrent call for the same commit should collapse into the first)", calls)
+	}
+
+	gh.mu.Lock()
+	defer gh.mu.Unlock()
+	if len(gh.reviewComments) != 1 {
+		t.Fatalf("got %d review comments, want 1 (concurrent duplicate reviews should post once, not twice)", len(gh.reviewComments))
+	}
+}
+
+func TestOrchestrator_ReviewPR_DoesNotCollapseDifferentHeadSHAs(t *testing.T) {
+	gh := &fakeGithubClient{files: []githubapp.PRFile{patchFile("a.go", 1)}}
+	provider := &FakeProvider{FindingsFunc: func(unit DiffUnit) ([]Finding, error) {
+		return []Finding{{File: unit.File, Line: 1, Severity: "error", Category: "bug", Message: "bug"}}, nil
+	}}
+
+	o := NewOrchestrator(provider, gh, nil, nil, nil)
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		errs[0] = o.ReviewPR(context.Background(), 42, "octo-org", "octo-repo", 7, "sha-one")
+	}()
+	go func() {
+		defer wg.Done()
+		errs[1] = o.ReviewPR(context.Background(), 42, "octo-org", "octo-repo", 7, "sha-two")
+	}()
+	wg.Wait()
+
+	if errs[0] != nil || errs[1] != nil {
+		t.Fatalf("unexpected errors: %v, %v", errs[0], errs[1])
+	}
+	if calls := atomic.LoadInt32(&gh.listPRFilesCalls); calls != 2 {
+		t.Fatalf("got %d ListPRFiles calls, want 2 (different commits must each get their own review, not collapse)", calls)
 	}
 }
 
