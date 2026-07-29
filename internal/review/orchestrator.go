@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"github.com/ismetkoralay/argus/internal/githubapp"
 	"github.com/ismetkoralay/argus/internal/logging"
 	"github.com/ismetkoralay/argus/internal/repoconfig"
@@ -87,6 +89,7 @@ type Orchestrator struct {
 	logger   *slog.Logger
 	metrics  Metrics
 	history  HistoryStore
+	group    singleflight.Group
 }
 
 // NewOrchestrator builds an Orchestrator. logger defaults to slog.Default()
@@ -104,12 +107,35 @@ func NewOrchestrator(provider Provider, github GithubClient, logger *slog.Logger
 	return &Orchestrator{provider: provider, github: github, logger: logger, metrics: metrics, history: history}
 }
 
-// ReviewPR fetches the PR's diff, reviews it, and posts inline comments
-// plus a summary comment. Provider errors on individual units are logged
-// and skipped rather than failing the whole review. The named return lets
-// the deferred completeCheckRun call see the review's final error (if any)
-// regardless of which return statement below produced it.
-func (o *Orchestrator) ReviewPR(ctx context.Context, installationID int64, owner, repo string, prNumber int, headSHA string) (err error) {
+// ReviewPR fetches the PR's diff, reviews it, and posts inline comments plus
+// a summary comment. It's a thin wrapper around reviewPR: two concurrent
+// calls for the same owner/repo/prNumber/headSHA — a genuine GitHub webhook
+// redelivery, or two callers triggering a review for the same commit close
+// together — collapse into a single reviewPR execution via singleflight,
+// sharing one result, rather than racing each other into posting duplicate
+// comments/check runs (dedupAgainstExisting only protects against a
+// *completed* prior review, not one still in flight). Keyed on headSHA, not
+// just the PR, so a legitimately different commit (e.g. a synchronize event
+// arriving while an opened-event review is still running) still gets its
+// own review — this doesn't obey FR-3 by omission.
+func (o *Orchestrator) ReviewPR(ctx context.Context, installationID int64, owner, repo string, prNumber int, headSHA string) error {
+	key := fmt.Sprintf("%s/%s#%d@%s", owner, repo, prNumber, headSHA)
+	_, err, shared := o.group.Do(key, func() (any, error) {
+		return nil, o.reviewPR(ctx, installationID, owner, repo, prNumber, headSHA)
+	})
+	if shared {
+		logging.FromContext(ctx, o.logger).Info("collapsed duplicate concurrent review",
+			"repo", owner+"/"+repo, "pr", prNumber, "head_sha", headSHA)
+	}
+	return err
+}
+
+// reviewPR does the actual work described on ReviewPR. Provider errors on
+// individual units are logged and skipped rather than failing the whole
+// review. The named return lets the deferred completeCheckRun call see the
+// review's final error (if any) regardless of which return statement below
+// produced it.
+func (o *Orchestrator) reviewPR(ctx context.Context, installationID int64, owner, repo string, prNumber int, headSHA string) (err error) {
 	// Fires exactly once per invocation regardless of exit path (success or
 	// an early error), matching "reviews processed" semantics and giving an
 	// accurate latency reading even on fast failures.
