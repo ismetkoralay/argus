@@ -13,7 +13,6 @@
 | GitHub client | `google/go-github` + `bradleyfalzon/ghinstallation` | App auth + installation tokens handled for you. |
 | LLM (local) | **Ollama** (e.g. `qwen2.5-coder`, `llama3.1`) | Runs free on localhost; good at code. |
 | Persistence (optional) | **Postgres** | Only if review-history/feedback is enabled (M4). |
-| Cache / dedup | **Redis** | Delivery-ID dedup, simple rate limiting. |
 | Deploy | Docker + k8s manifests, **kind** | No cloud cost; lighter than minikube (runs nodes as containers). |
 | Local webhook tunnel | `smee.io` client or `cloudflared` | Expose localhost to GitHub during dev. |
 
@@ -24,7 +23,7 @@
    GitHub  ─────▶│ Webhook HTTP │◀── (HMAC-signed)
                  │   server     │
                  └──────┬───────┘
-                        │ verify sig + dedup (Redis)
+                        │ verify sig
                         ▼
                  ┌──────────────┐     ┌────────────────┐
                  │  Review      │────▶│ GitHub API     │ fetch diff, post comments
@@ -44,9 +43,11 @@
 ### 3.1 Webhook Server
 - Single endpoint `POST /webhooks/github`.
 - Verifies `X-Hub-Signature-256` (HMAC-SHA256 with the app webhook secret).
-- Dedupes on `X-GitHub-Delivery` via Redis `SETNX` with TTL.
 - Parses event type from `X-GitHub-Event`; routes `pull_request` and `issue_comment` to handlers, ACKs everything else with 200.
 - **Responds 200 immediately**, then processes asynchronously (goroutine + bounded worker pool) so GitHub doesn't time out.
+- No delivery-ID dedup happens at this layer (an earlier design sketched Redis `SETNX` for
+  this; it was never built — see §3.5 for what protects against a redelivered or duplicated
+  webhook instead).
 
 ### 3.2 GitHub Client Layer
 - App-level JWT signs requests to mint **installation tokens** per repo install.
@@ -109,6 +110,13 @@ internal state or escape the review-comment surface.
 - Aggregate findings, apply severity floor + per-PR comment cap from config.
 - Dedup against existing Argus comments (match on file+line+message hash) so re-reviews don't repeat.
 - Post inline comments as a single GitHub *review*, then upsert the summary comment.
+- Two concurrent review requests for the same `owner/repo/prNumber/headSHA` — a genuine GitHub
+  webhook redelivery, or two triggers landing close together for the same commit — collapse
+  into one execution via an in-process `singleflight.Group`, sharing a single result, instead
+  of both racing past the comment-dedup check above (which only protects against a *prior,
+  completed* review, not one still in flight) and both posting. Keyed on `headSHA`, not just
+  the PR, so a genuinely new commit (e.g. a `synchronize` arriving mid-review) still gets its
+  own review.
 
 ### 3.6 Config Loader
 - Reads `.argus.yml` from the PR's head ref (falls back to defaults).
@@ -130,13 +138,14 @@ persona: "concise senior engineer"
 reviews(id, repo, pr_number, head_sha, created_at, findings_count, latency_ms)
 findings(id, review_id, file, line, severity, category, message, feedback) -- feedback: 👍/👎
 ```
-Default build keeps Argus **stateless** apart from Redis dedup keys.
+Default build keeps Argus fully **stateless** — no Redis, no required database. Dedup and
+duplicate-review protection are both handled in-process (see §3.1 and §3.5).
 
 ## 5. Local Development Flow
 1. `ollama pull qwen2.5-coder` and run `ollama serve`.
 2. Register a GitHub App (dev): set webhook URL to your `smee.io` channel, grant `pull_requests: write`, `contents: read`, `issues: write`. Subscribe to `pull_request` + `issue_comment`.
 3. Run the smee client to forward to `localhost:8080/webhooks/github`.
-4. `docker compose up` (server + Redis), install the App on a throwaway test repo, open a PR, watch comments appear.
+4. `docker compose up` (server + Postgres), install the App on a throwaway test repo, open a PR, watch comments appear.
 
 ## 6. Deployment (kind)
 - Multi-stage `Dockerfile` → tiny distroless image.
