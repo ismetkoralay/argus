@@ -4,6 +4,7 @@ package webhook
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"regexp"
@@ -67,6 +68,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	payload, err := github.ValidatePayload(r, h.secret)
 	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			h.logger.Warn("webhook payload exceeds max size", "err", err, "limit", tooLarge.Limit)
+			http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		h.logger.Warn("webhook signature validation failed", "err", err)
 		http.Error(w, "invalid signature", http.StatusUnauthorized)
 		return
