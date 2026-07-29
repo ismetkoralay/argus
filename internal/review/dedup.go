@@ -17,6 +17,20 @@ const findingMarkerFmt = "<!-- argus-finding:%s -->"
 
 var findingMarkerRe = regexp.MustCompile(`<!-- argus-finding:([0-9a-f]+) -->`)
 
+// htmlCommentRe matches any HTML comment, greedy enough to span newlines but
+// non-greedy between delimiters so it closes at the first "-->".
+var htmlCommentRe = regexp.MustCompile(`(?s)<!--.*?-->`)
+
+// stripHTMLComments removes any HTML comment from s. Finding.Message and
+// Finding.Suggestion are otherwise-unsanitized LLM output; without this, a
+// manipulated response could embed a fake "<!-- argus-finding:... -->" (or
+// "<!-- argus-summary -->") marker inside its own text, and extractFindingID
+// would match that forged marker instead of (or as well as) the real one
+// withFindingMarker appends afterward.
+func stripHTMLComments(s string) string {
+	return htmlCommentRe.ReplaceAllString(s, "")
+}
+
 // FindingID returns a stable identity for a Finding, derived from the file
 // and line only. The LLM's message wording (and even its category/severity
 // pick) isn't stable across review runs for the same unchanged code, so

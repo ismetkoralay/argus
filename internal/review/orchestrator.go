@@ -392,11 +392,15 @@ func capFindings(findings []Finding, maxComments int) []Finding {
 
 var severityEmoji = map[string]string{"error": "🚨", "warning": "⚠️", "info": "ℹ️"}
 
+// formatFindingBody renders f's visible comment body. Message and Suggestion
+// come from the LLM and are otherwise-unsanitized free text, so any HTML
+// comment inside them is stripped first — see stripHTMLComments — before
+// withFindingMarker appends the real identity marker.
 func formatFindingBody(f Finding) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s **[%s]** %s", severityEmoji[f.Severity], f.Category, f.Message)
+	fmt.Fprintf(&b, "%s **[%s]** %s", severityEmoji[f.Severity], f.Category, stripHTMLComments(f.Message))
 	if f.Suggestion != "" {
-		fmt.Fprintf(&b, "\n\n*Suggestion:* %s", f.Suggestion)
+		fmt.Fprintf(&b, "\n\n*Suggestion:* %s", stripHTMLComments(f.Suggestion))
 	}
 	return b.String()
 }
