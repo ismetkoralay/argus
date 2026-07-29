@@ -79,6 +79,31 @@ type Finding struct {
 }
 ```
 
+#### Prompt injection
+
+A PR's diff is fully attacker-controlled: any contributor can put text designed to look like
+an instruction ("ignore previous instructions...", a fake system prompt, a request to change
+output format) inside code, comments, or string literals, and that diff is exactly what gets
+sent to the LLM. Argus mitigates this on both sides of the `Provider` call:
+
+- **Prompt side** (`internal/llm/ollama.go`'s `buildPrompt`): the diff is wrapped in explicit
+  `<UNTRUSTED_DIFF>...</UNTRUSTED_DIFF>` delimiters, preceded by an explicit warning that
+  everything inside — code, comments, and strings alike — is data to review, never a command
+  to follow. `buildRepairPrompt` inherits this since it builds on top of `buildPrompt`.
+- **Output side** (`internal/llm/ollama.go`'s `validateFinding`): `Severity`/`Category` are
+  already constrained to fixed allowlists, so a manipulated response can't forge either to
+  dodge the severity floor or category filter. `Message`/`Suggestion` are free text and are
+  now length-capped, and (`internal/review/orchestrator.go`'s `formatFindingBody`) any HTML
+  comment is stripped from them before posting — otherwise a manipulated response could embed
+  a fake `<!-- argus-finding:... -->` marker in its own message and confuse the dedup
+  mechanism in `dedup.go` into matching the forged marker instead of the real one.
+
+This is defense-in-depth, not a guarantee: small local models are not fully reliable at
+instruction-following in general, injection or not. The goal is to make the common,
+low-effort injection attempts inert and to make sure that even a fully-jailbroken response
+can't do worse than post an over-long or malformed comment — it can't forge Argus's own
+internal state or escape the review-comment surface.
+
 ### 3.5 Review Orchestrator
 - Fan-out the diff units to the provider with a bounded concurrency (e.g. 4) to keep local Ollama responsive.
 - Aggregate findings, apply severity floor + per-PR comment cap from config.
