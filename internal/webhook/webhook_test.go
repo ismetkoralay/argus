@@ -1,10 +1,13 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +15,8 @@ import (
 	"time"
 
 	"github.com/google/go-github/v88/github"
+
+	"github.com/ismetkoralay/argus/internal/logging"
 )
 
 const testSecret = "test-secret"
@@ -476,5 +481,50 @@ func TestHandler_ReviewCommentRouting(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// logCapturingFeedback logs one line through the context logger it's given,
+// so TestHandler_ReviewCommentTask_LoggerCarriesRepoAndPR can inspect what
+// correlation fields actually reached a log line on the feedback path.
+type logCapturingFeedback struct {
+	called chan struct{}
+}
+
+func (f *logCapturingFeedback) RecordFeedback(ctx context.Context, _ int64, _, _ string, _ int, _ int64, _ string) error {
+	logging.FromContext(ctx).Info("feedback recorded")
+	close(f.called)
+	return nil
+}
+
+func TestHandler_ReviewCommentTask_LoggerCarriesRepoAndPR(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+	feedback := &logCapturingFeedback{called: make(chan struct{})}
+
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/github", strings.NewReader(argusGoodReplyPayload))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(github.SHA256SignatureHeader, sign(testSecret, argusGoodReplyPayload))
+	req.Header.Set(github.EventTypeHeader, "pull_request_review_comment")
+
+	h := NewHandler([]byte(testSecret), newFakeReviewer(), feedback, logger)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	select {
+	case <-feedback.called:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("expected feedback handler to be called, timed out waiting")
+	}
+
+	var logLine struct {
+		Repo string `json:"repo"`
+		PR   int    `json:"pr"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &logLine); err != nil {
+		t.Fatalf("failed to parse log line: %v (raw: %s)", err, buf.String())
+	}
+	if logLine.Repo != "octo-org/octo-repo" || logLine.PR != 7 {
+		t.Fatalf("got repo=%q pr=%d, want repo=octo-org/octo-repo pr=7 — feedback-path log lines should carry repo/pr correlation like the review path does", logLine.Repo, logLine.PR)
 	}
 }
