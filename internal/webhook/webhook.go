@@ -165,9 +165,11 @@ func (h *handler) issueCommentTask(e *github.IssueCommentEvent, reqLogger *slog.
 // pull_request_review_comment event, or nil unless it's a newly created
 // "/argus good"/"/argus bad" reply (comment.in_reply_to_id set — a fresh
 // top-level review comment has nothing to attribute feedback to) from a
-// non-bot user. reqLogger already carries the delivery ID; the returned
-// closure stores it on the context passed to the feedback handler so every
-// log line is correlated.
+// non-bot user. reqLogger already carries the delivery ID; it's enriched
+// with repo/pr below (unlike pullRequestTask, FeedbackHandler.RecordFeedback
+// has no later point where all three are guaranteed present, so this is
+// where it has to happen) and the closure stores it on the context passed
+// to the feedback handler so every log line is correlated.
 func (h *handler) reviewCommentTask(e *github.PullRequestReviewCommentEvent, reqLogger *slog.Logger) func() {
 	if e.GetAction() != "created" {
 		return nil
@@ -192,6 +194,7 @@ func (h *handler) reviewCommentTask(e *github.PullRequestReviewCommentEvent, req
 	owner := e.GetRepo().GetOwner().GetLogin()
 	repo := e.GetRepo().GetName()
 	prNumber := e.GetPullRequest().GetNumber()
+	reqLogger = reqLogger.With("repo", owner+"/"+repo, "pr", prNumber)
 
 	return func() {
 		ctx := logging.WithLogger(context.Background(), reqLogger)
